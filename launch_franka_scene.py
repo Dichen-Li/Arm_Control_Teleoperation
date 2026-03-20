@@ -14,6 +14,13 @@ os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")
 
 parser = argparse.ArgumentParser(description="Xbox teleoperation for a Franka arm in Isaac Sim using pygame.")
 parser.add_argument(
+    "--mode",
+    type=str,
+    default="scene",
+    choices=["scene", "pick_cube_task"],
+    help="Run either the standalone teleop scene or the standard Isaac Lab pick cube task.",
+)
+parser.add_argument(
     "--workspace",
     type=str,
     default="simple_room",
@@ -27,6 +34,36 @@ parser.add_argument(
     default=[0.0, 0.0, 0.0],
     metavar=("X", "Y", "Z"),
     help="World position of the Franka base.",
+)
+parser.add_argument(
+    "--task_env",
+    type=str,
+    default="Isaac-Lift-Cube-Franka-IK-Abs-v0",
+    help="Gym task id to launch when --mode pick_cube_task is selected.",
+)
+parser.add_argument(
+    "--task_num_envs",
+    type=int,
+    default=1,
+    help="Number of environments to simulate for the pick cube task.",
+)
+parser.add_argument(
+    "--task_success_threshold",
+    type=float,
+    default=0.02,
+    help="Goal-distance threshold used for the pick cube success metric.",
+)
+parser.add_argument(
+    "--task_metrics_interval",
+    type=int,
+    default=25,
+    help="Print pick cube evaluation metrics every N simulation steps.",
+)
+parser.add_argument(
+    "--disable_fabric",
+    action="store_true",
+    default=False,
+    help="Disable fabric and use USD I/O operations when launching the task environment.",
 )
 parser.add_argument(
     "--speed_base",
@@ -101,8 +138,6 @@ app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
 
 
-import math
-
 import pygame
 import torch
 
@@ -113,7 +148,7 @@ from omni.isaac.lab.managers import SceneEntityCfg
 from omni.isaac.lab.scene import InteractiveScene, InteractiveSceneCfg
 from omni.isaac.lab.utils import configclass
 from omni.isaac.lab.utils.assets import ISAAC_NUCLEUS_DIR
-from omni.isaac.lab.utils.math import quat_apply, subtract_frame_transforms
+from omni.isaac.lab.utils.math import apply_delta_pose, quat_apply, subtract_frame_transforms
 from omni.isaac.lab_assets import FRANKA_PANDA_HIGH_PD_CFG
 
 
@@ -245,11 +280,6 @@ class PygameXboxController:
         self._button_states[button_id] = current
         return current and not previous
 
-    def _button_down(self, button_id: int) -> bool:
-        current = bool(self._joystick.get_button(button_id))
-        self._button_states[button_id] = current
-        return current
-
     @staticmethod
     def _clamp_vector_norm(vector: torch.Tensor, max_norm: float) -> torch.Tensor:
         norm = torch.linalg.vector_norm(vector)
@@ -304,7 +334,51 @@ def reset_robot_state(robot, finger_joint_ids) -> None:
     robot.reset()
 
 
-def main() -> None:
+def _get_pick_cube_ik_frame_pose(env) -> tuple[torch.Tensor, torch.Tensor]:
+    arm_action_term = env.unwrapped.action_manager.get_term("arm_action")
+    ee_position, ee_orientation = arm_action_term._compute_frame_pose()
+    return ee_position.clone(), ee_orientation.clone()
+
+
+def _compute_pick_cube_task_action(env, teleop_interface, sim_dt: float) -> torch.Tensor:
+    ee_position, ee_orientation = _get_pick_cube_ik_frame_pose(env)
+    num_envs = ee_position.shape[0]
+
+    twist_local, close_gripper = teleop_interface.advance()
+    twist_local = twist_local.to(device=env.unwrapped.device, dtype=torch.float32).unsqueeze(0).repeat(num_envs, 1)
+
+    linear_cmd = quat_apply(ee_orientation, twist_local[:, 0:3])
+    angular_cmd = quat_apply(ee_orientation, twist_local[:, 3:6])
+    delta_pose = torch.cat([linear_cmd, angular_cmd], dim=1) * sim_dt
+    desired_position, desired_orientation = apply_delta_pose(ee_position, ee_orientation, delta_pose)
+
+    actions = torch.zeros((num_envs, 8), dtype=torch.float32, device=env.unwrapped.device)
+    actions[:, 0:3] = desired_position
+    actions[:, 3:7] = desired_orientation
+    actions[:, 7] = -1.0 if close_gripper else 1.0
+    return actions
+
+
+def _print_pick_cube_metrics(env, rewards: torch.Tensor, step_count: int) -> None:
+    command_term = env.unwrapped.command_manager.get_term("object_pose")
+    success = env.unwrapped.termination_manager.get_term("object_reached_goal").float()
+
+    position_error = command_term.metrics.get("position_error")
+    orientation_error = command_term.metrics.get("orientation_error")
+
+    reward_mean = rewards.float().mean().item()
+    success_rate = success.mean().item()
+    metrics_msg = f"[pick_cube_task] step={step_count} reward_mean={reward_mean:.4f} success_rate={success_rate:.3f}"
+
+    if position_error is not None:
+        metrics_msg += f" position_error={position_error.mean().item():.4f}"
+    if orientation_error is not None:
+        metrics_msg += f" orientation_error={orientation_error.mean().item():.4f}"
+
+    print(metrics_msg)
+
+
+def run_scene_teleop() -> None:
     sim, scene = create_scene()
     robot = scene["robot"]
 
@@ -380,6 +454,71 @@ def main() -> None:
         current_step += 1
         if args_cli.steps > 0 and current_step >= args_cli.steps:
             break
+
+
+def run_pick_cube_task() -> None:
+    import gymnasium as gym
+
+    import omni.isaac.lab_tasks  # noqa: F401
+    import omni.isaac.lab_tasks.manager_based.manipulation.lift.mdp as lift_mdp
+    from omni.isaac.lab.managers import TerminationTermCfg as DoneTerm
+    from omni.isaac.lab_tasks.utils import parse_env_cfg
+
+    env_cfg = parse_env_cfg(
+        args_cli.task_env,
+        device=args_cli.device,
+        num_envs=args_cli.task_num_envs,
+        use_fabric=not args_cli.disable_fabric,
+    )
+    env_cfg.terminations.time_out = None
+    env_cfg.terminations.object_reached_goal = DoneTerm(
+        func=lift_mdp.object_reached_goal,
+        params={"command_name": "object_pose", "threshold": args_cli.task_success_threshold},
+    )
+
+    env = gym.make(args_cli.task_env, cfg=env_cfg)
+    env.reset()
+
+    teleop_interface = PygameXboxController(dead_zone=args_cli.dead_zone)
+    print(teleop_interface)
+    print("Task mode note: Y resets the pick cube episode.")
+    print(
+        f"Loaded task {args_cli.task_env} with {env.unwrapped.num_envs} env(s). "
+        f"Success threshold: {args_cli.task_success_threshold:.3f}"
+    )
+
+    current_step = 0
+    metrics_interval = max(1, args_cli.task_metrics_interval)
+    sim_dt = env_cfg.sim.dt * env_cfg.decimation
+
+    while simulation_app.is_running():
+        if teleop_interface.consume_home_request():
+            teleop_interface.reset()
+            env.reset()
+            continue
+
+        with torch.inference_mode():
+            actions = _compute_pick_cube_task_action(env, teleop_interface, sim_dt)
+            step_result = env.step(actions)
+            if len(step_result) == 4:
+                _, rewards, _, _ = step_result
+            else:
+                _, rewards, _, _, _ = step_result
+
+        current_step += 1
+        if current_step % metrics_interval == 0:
+            _print_pick_cube_metrics(env, rewards, current_step)
+        if args_cli.steps > 0 and current_step >= args_cli.steps:
+            break
+
+    env.close()
+
+
+def main() -> None:
+    if args_cli.mode == "pick_cube_task":
+        run_pick_cube_task()
+        return
+    run_scene_teleop()
 
 
 if __name__ == "__main__":
