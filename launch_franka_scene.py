@@ -1,4 +1,4 @@
-"""Launch a Franka scene in Isaac Sim and execute a predefined trajectory."""
+"""Launch a Franka scene in Isaac Sim and teleoperate the end effector with an Xbox controller via pygame."""
 
 import argparse
 import os
@@ -9,9 +9,10 @@ from omni.isaac.lab.app import AppLauncher
 
 USER_SITE_MARKER = f"{os.sep}.local{os.sep}lib{os.sep}python"
 sys.path = [path for path in sys.path if USER_SITE_MARKER not in path]
+os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")
 
 
-parser = argparse.ArgumentParser(description="Launch a Franka scene in Isaac Sim.")
+parser = argparse.ArgumentParser(description="Xbox teleoperation for a Franka arm in Isaac Sim using pygame.")
 parser.add_argument(
     "--workspace",
     type=str,
@@ -25,26 +26,67 @@ parser.add_argument(
     nargs=3,
     default=[0.0, 0.0, 0.0],
     metavar=("X", "Y", "Z"),
-    help="World position for the Franka base.",
+    help="World position of the Franka base.",
 )
 parser.add_argument(
-    "--trajectory",
-    type=str,
-    default="wave",
-    choices=["wave", "reach"],
-    help="Predefined Franka joint-space trajectory to execute.",
-)
-parser.add_argument(
-    "--segment_duration",
+    "--speed_base",
     type=float,
-    default=1.5,
-    help="Duration in seconds for each trajectory segment.",
+    default=3.5,
+    help="Base speed scaling applied to the commanded Cartesian twist.",
 )
 parser.add_argument(
-    "--loop_trajectory",
-    action="store_true",
-    default=False,
-    help="Loop the predefined trajectory instead of holding the final pose.",
+    "--speed_gain_rt",
+    type=float,
+    default=6.5,
+    help="Additional speed scaling gain contributed by the right trigger.",
+)
+parser.add_argument(
+    "--speed_gain_lt",
+    type=float,
+    default=2.5,
+    help="Speed reduction gain contributed by the left trigger.",
+)
+parser.add_argument(
+    "--speed_min",
+    type=float,
+    default=0.5,
+    help="Minimum allowed speed scale.",
+)
+parser.add_argument(
+    "--speed_max",
+    type=float,
+    default=10.0,
+    help="Maximum allowed speed scale.",
+)
+parser.add_argument(
+    "--v_max",
+    type=float,
+    default=2.5,
+    help="Maximum Cartesian translation speed magnitude in m/s.",
+)
+parser.add_argument(
+    "--w_max",
+    type=float,
+    default=9.0,
+    help="Maximum Cartesian angular speed magnitude in rad/s.",
+)
+parser.add_argument(
+    "--dead_zone",
+    type=float,
+    default=0.1,
+    help="Deadzone applied to axes and triggers.",
+)
+parser.add_argument(
+    "--open_gripper_pos",
+    type=float,
+    default=0.04,
+    help="Finger joint target for the open gripper state.",
+)
+parser.add_argument(
+    "--closed_gripper_pos",
+    type=float,
+    default=0.0,
+    help="Finger joint target for the closed gripper state.",
 )
 parser.add_argument(
     "--steps",
@@ -59,126 +101,283 @@ app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
 
 
-import numpy as np
-from omni.isaac.core.robots import Robot
-from omni.isaac.core.utils.nucleus import get_assets_root_path
-from omni.isaac.core.utils.stage import add_reference_to_stage
-from omni.isaac.core.utils.types import ArticulationAction
-from omni.isaac.core.utils.viewports import set_camera_view
-from omni.isaac.core.world import World
-from pxr import Gf, Sdf, UsdLux
+import math
+
+import pygame
+import torch
+
+import omni.isaac.lab.sim as sim_utils
+from omni.isaac.lab.assets import AssetBaseCfg
+from omni.isaac.lab.controllers import DifferentialIKController, DifferentialIKControllerCfg
+from omni.isaac.lab.managers import SceneEntityCfg
+from omni.isaac.lab.scene import InteractiveScene, InteractiveSceneCfg
+from omni.isaac.lab.utils import configclass
+from omni.isaac.lab.utils.assets import ISAAC_NUCLEUS_DIR
+from omni.isaac.lab.utils.math import quat_apply, subtract_frame_transforms
+from omni.isaac.lab_assets import FRANKA_PANDA_HIGH_PD_CFG
 
 
-ROBOT_USD_RELATIVE_PATH = "Isaac/Robots/Franka/franka.usd"
 WORKSPACE_USD_RELATIVE_PATHS = {
-    "simple_room": "Isaac/Environments/Simple_Room/simple_room.usd",
-    "grid": "Isaac/Environments/Grid/default_environment.usd",
-}
-ROBOT_PRIM_PATH = "/World/Franka"
-
-
-def add_lighting(stage) -> None:
-    """Add a dome light to keep the scene readable in simple setups."""
-    light = UsdLux.DomeLight.Define(stage, Sdf.Path("/World/DomeLight"))
-    light.CreateIntensityAttr(1500.0)
-    light.CreateColorAttr(Gf.Vec3f(1.0, 1.0, 1.0))
-
-
-TRAJECTORY_WAYPOINTS = {
-    "wave": [
-        np.array([0.00, -0.75, 0.00, -2.10, 0.00, 1.60, 0.75, 0.04, 0.04], dtype=np.float32),
-        np.array([0.35, -0.95, -0.20, -2.05, 0.10, 1.80, 1.10, 0.04, 0.04], dtype=np.float32),
-        np.array([-0.35, -0.95, 0.20, -2.05, -0.10, 1.80, 0.45, 0.04, 0.04], dtype=np.float32),
-        np.array([0.35, -0.95, -0.20, -2.05, 0.10, 1.80, 1.10, 0.04, 0.04], dtype=np.float32),
-        np.array([0.00, -0.75, 0.00, -2.10, 0.00, 1.60, 0.75, 0.04, 0.04], dtype=np.float32),
-    ],
-    "reach": [
-        np.array([0.00, -0.75, 0.00, -2.10, 0.00, 1.60, 0.75, 0.04, 0.04], dtype=np.float32),
-        np.array([0.15, -0.60, -0.10, -1.80, 0.00, 1.35, 0.90, 0.04, 0.04], dtype=np.float32),
-        np.array([0.35, -0.45, -0.15, -1.55, 0.05, 1.15, 1.00, 0.04, 0.04], dtype=np.float32),
-        np.array([0.10, -0.65, 0.10, -1.95, -0.05, 1.45, 0.70, 0.04, 0.04], dtype=np.float32),
-        np.array([0.00, -0.75, 0.00, -2.10, 0.00, 1.60, 0.75, 0.04, 0.04], dtype=np.float32),
-    ],
+    "simple_room": "Environments/Simple_Room/simple_room.usd",
+    "grid": "Environments/Grid/default_environment.usd",
 }
 
 
-def build_trajectory(waypoints: list[np.ndarray], segment_duration: float, physics_dt: float) -> list[np.ndarray]:
-    """Linearly interpolate joint-space waypoints into per-step targets."""
-    steps_per_segment = max(1, int(round(segment_duration / physics_dt)))
-    trajectory = []
-    for start, end in zip(waypoints[:-1], waypoints[1:]):
-        for alpha in np.linspace(0.0, 1.0, steps_per_segment, endpoint=False, dtype=np.float32):
-            trajectory.append((1.0 - alpha) * start + alpha * end)
-    trajectory.append(waypoints[-1].copy())
-    return trajectory
+class PygameXboxController:
+    """Read an Xbox controller through pygame and expose a unified Cartesian twist command."""
+
+    AXIS_LEFT_X = 0
+    AXIS_LEFT_Y = 1
+    AXIS_LT = 2
+    AXIS_RIGHT_X = 3
+    AXIS_RIGHT_Y = 4
+    AXIS_RT = 5
+
+    BUTTON_A = 0
+    BUTTON_B = 1
+    BUTTON_Y = 3
+    BUTTON_LB = 4
+    BUTTON_RB = 5
+
+    def __init__(self, dead_zone: float = 0.1):
+        pygame.init()
+        pygame.joystick.init()
+        if pygame.joystick.get_count() == 0:
+            raise RuntimeError("No joystick detected by pygame. Connect the Xbox controller and try again.")
+
+        self._joystick = pygame.joystick.Joystick(0)
+        self._joystick.init()
+        self.dead_zone = dead_zone
+        self._close_gripper = False
+        self._home_requested = False
+        self._button_states: dict[int, bool] = {}
+
+    def __del__(self):
+        try:
+            self._joystick.quit()
+        except Exception:
+            pass
+        pygame.quit()
+
+    def __str__(self) -> str:
+        msg = f"Pygame Xbox Controller: {self._joystick.get_name()}\n"
+        msg += "\tSpeed up / down: RT / LT\n"
+        msg += "\tTranslate X/Y: Left Stick\n"
+        msg += "\tTranslate Z: D-Pad Up / Down\n"
+        msg += "\tRoll / Pitch: Right Stick X / Y\n"
+        msg += "\tYaw: D-Pad Left / Right\n"
+        msg += "\tClose / Open gripper: A / B\n"
+        msg += "\tReset to home pose: Y\n"
+        return msg
+
+    def reset(self):
+        self._close_gripper = False
+        self._home_requested = False
+        self._button_states.clear()
+        pygame.event.pump()
+
+    def consume_home_request(self) -> bool:
+        requested = self._home_requested
+        self._home_requested = False
+        return requested
+
+    def advance(self) -> tuple[torch.Tensor, bool]:
+        pygame.event.pump()
+
+        if self._button_pressed(self.BUTTON_A):
+            self._close_gripper = True
+        if self._button_pressed(self.BUTTON_B):
+            self._close_gripper = False
+        if self._button_pressed(self.BUTTON_Y):
+            self._home_requested = True
+
+        left_x = self._axis(self.AXIS_LEFT_X)
+        left_y = self._axis(self.AXIS_LEFT_Y)
+        right_x = self._axis(self.AXIS_RIGHT_X)
+        right_y = self._axis(self.AXIS_RIGHT_Y)
+        hat_x, hat_y = self._hat()
+
+        speed_scale = self._compute_speed_scale()
+
+        vx = -left_y
+        vy = left_x
+        vz = hat_y
+        wx = -right_x
+        wy = -right_y
+        wz = hat_x
+
+        linear = torch.tensor([vx, vy, vz], dtype=torch.float32)
+        angular = torch.tensor([wx, wy, wz], dtype=torch.float32)
+
+        linear = self._clamp_vector_norm(speed_scale * linear, args_cli.v_max)
+        angular = self._clamp_vector_norm(speed_scale * angular, args_cli.w_max)
+        twist = torch.cat([linear, angular], dim=0)
+        return twist, self._close_gripper
+
+    def _compute_speed_scale(self) -> float:
+        rt = self._trigger(self.AXIS_RT)
+        lt = self._trigger(self.AXIS_LT)
+        scale = args_cli.speed_base + args_cli.speed_gain_rt * rt - args_cli.speed_gain_lt * lt
+        return float(max(args_cli.speed_min, min(args_cli.speed_max, scale)))
+
+    def _axis(self, axis_id: int) -> float:
+        value = float(self._joystick.get_axis(axis_id))
+        if abs(value) < self.dead_zone:
+            return 0.0
+        return value
+
+    def _trigger(self, axis_id: int) -> float:
+        raw = float(self._joystick.get_axis(axis_id))
+        value = 0.5 * (raw + 1.0)
+        if value < self.dead_zone:
+            return 0.0
+        return max(0.0, min(1.0, value))
+
+    def _hat(self) -> tuple[float, float]:
+        if self._joystick.get_numhats() == 0:
+            return 0.0, 0.0
+        hat_x, hat_y = self._joystick.get_hat(0)
+        return float(hat_x), float(hat_y)
+
+    def _button_pressed(self, button_id: int) -> bool:
+        current = bool(self._joystick.get_button(button_id))
+        previous = self._button_states.get(button_id, False)
+        self._button_states[button_id] = current
+        return current and not previous
+
+    def _button_down(self, button_id: int) -> bool:
+        current = bool(self._joystick.get_button(button_id))
+        self._button_states[button_id] = current
+        return current
+
+    @staticmethod
+    def _clamp_vector_norm(vector: torch.Tensor, max_norm: float) -> torch.Tensor:
+        norm = torch.linalg.vector_norm(vector)
+        if norm <= max_norm or norm <= 1.0e-8:
+            return vector
+        return vector * (max_norm / norm)
 
 
-def build_scene() -> tuple[World, Robot]:
-    """Create the world, load the workspace, and add a controllable Franka articulation."""
-    world = World(stage_units_in_meters=1.0)
-    add_lighting(world.stage)
+@configclass
+class TeleopSceneCfg(InteractiveSceneCfg):
+    """Single-robot scene for Franka end-effector teleoperation."""
 
-    assets_root_path = get_assets_root_path()
-    if assets_root_path is None:
-        raise RuntimeError(
-            "Isaac Sim assets root could not be resolved. Make sure the Isaac Sim assets are available "
-            "to this environment before running the script."
-        )
-
-    workspace_usd_path = f"{assets_root_path}/{WORKSPACE_USD_RELATIVE_PATHS[args_cli.workspace]}"
-    add_reference_to_stage(usd_path=workspace_usd_path, prim_path="/World/Workspace")
-
-    robot_usd_path = f"{assets_root_path}/{ROBOT_USD_RELATIVE_PATH}"
-    add_reference_to_stage(usd_path=robot_usd_path, prim_path=ROBOT_PRIM_PATH)
-
-    franka = world.scene.add(
-        Robot(
-            prim_path=ROBOT_PRIM_PATH,
-            name="franka",
-            position=np.array(args_cli.robot_position, dtype=np.float32),
-        )
+    workspace = AssetBaseCfg(
+        prim_path="/World/Workspace",
+        spawn=sim_utils.UsdFileCfg(usd_path=""),
     )
 
-    if not args_cli.headless:
-        if args_cli.workspace == "simple_room":
-            set_camera_view(
-                eye=[2.2, -1.6, 1.6],
-                target=[args_cli.robot_position[0], args_cli.robot_position[1], 0.7],
-                camera_prim_path="/OmniverseKit_Persp",
-            )
-        else:
-            set_camera_view(
-                eye=[2.2, 1.8, 1.4],
-                target=[0.0, 0.0, 0.6],
-                camera_prim_path="/OmniverseKit_Persp",
-            )
+    dome_light = AssetBaseCfg(
+        prim_path="/World/Light",
+        spawn=sim_utils.DomeLightCfg(intensity=3000.0, color=(0.75, 0.75, 0.75)),
+    )
 
-    world.reset()
-    franka.initialize()
-    return world, franka
+    robot = FRANKA_PANDA_HIGH_PD_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
+
+
+def create_scene() -> tuple[sim_utils.SimulationContext, InteractiveScene]:
+    """Create the simulation context and interactive scene."""
+    sim_cfg = sim_utils.SimulationCfg(dt=0.01, device=args_cli.device)
+    sim = sim_utils.SimulationContext(sim_cfg)
+
+    scene_cfg = TeleopSceneCfg(num_envs=1, env_spacing=2.0)
+    scene_cfg.workspace.spawn.usd_path = f"{ISAAC_NUCLEUS_DIR}/{WORKSPACE_USD_RELATIVE_PATHS[args_cli.workspace]}"
+    scene_cfg.robot.init_state.pos = tuple(args_cli.robot_position)
+    scene = InteractiveScene(scene_cfg)
+
+    if args_cli.workspace == "simple_room":
+        sim.set_camera_view([2.2, -1.6, 1.6], [args_cli.robot_position[0], args_cli.robot_position[1], 0.7])
+    else:
+        sim.set_camera_view([2.2, 1.8, 1.4], [0.0, 0.0, 0.6])
+
+    sim.reset()
+    return sim, scene
+
+
+def reset_robot_state(robot, finger_joint_ids) -> None:
+    """Reset the Franka to its default joint configuration and open the gripper."""
+    joint_pos = robot.data.default_joint_pos.clone()
+    joint_vel = robot.data.default_joint_vel.clone()
+    joint_pos[:, finger_joint_ids] = args_cli.open_gripper_pos
+    robot.write_joint_state_to_sim(joint_pos, joint_vel)
+    robot.set_joint_position_target(joint_pos)
+    robot.reset()
 
 
 def main() -> None:
-    world, franka = build_scene()
-    physics_dt = world.get_physics_dt()
-    trajectory = build_trajectory(TRAJECTORY_WAYPOINTS[args_cli.trajectory], args_cli.segment_duration, physics_dt)
+    sim, scene = create_scene()
+    robot = scene["robot"]
+
+    teleop_interface = PygameXboxController(dead_zone=args_cli.dead_zone)
+    print(teleop_interface)
+
+    robot_entity_cfg = SceneEntityCfg("robot", joint_names=["panda_joint.*"], body_names=["panda_hand"])
+    robot_entity_cfg.resolve(scene)
+    arm_joint_ids = robot_entity_cfg.joint_ids
+    finger_joint_ids = robot.find_joints("panda_finger_joint.*")[0]
+
+    ee_jacobi_idx = robot_entity_cfg.body_ids[0] - 1 if robot.is_fixed_base else robot_entity_cfg.body_ids[0]
+
+    diff_ik_cfg = DifferentialIKControllerCfg(command_type="pose", use_relative_mode=True, ik_method="dls")
+    diff_ik_controller = DifferentialIKController(diff_ik_cfg, num_envs=scene.num_envs, device=sim.device)
+
+    teleop_interface.reset()
+    reset_robot_state(robot, finger_joint_ids)
+    scene.write_data_to_sim()
+    sim.step()
+    scene.update(sim.get_physics_dt())
 
     current_step = 0
-    trajectory_index = 0
+    sim_dt = sim.get_physics_dt()
 
     while simulation_app.is_running():
-        if trajectory_index < len(trajectory):
-            target = trajectory[trajectory_index]
-            trajectory_index += 1
-        else:
-            target = trajectory[-1]
-            if args_cli.loop_trajectory:
-                trajectory_index = 0
+        if teleop_interface.consume_home_request():
+            teleop_interface.reset()
+            diff_ik_controller.reset()
+            reset_robot_state(robot, finger_joint_ids)
+            scene.write_data_to_sim()
+            sim.step()
+            scene.update(sim_dt)
+            current_step += 1
+            if args_cli.steps > 0 and current_step >= args_cli.steps:
+                break
+            continue
 
-        franka.apply_action(ArticulationAction(joint_positions=target))
-        world.step(render=True)
+        twist_local, close_gripper = teleop_interface.advance()
+
+        jacobian = robot.root_physx_view.get_jacobians()[:, ee_jacobi_idx, :, arm_joint_ids]
+        ee_pose_w = robot.data.body_state_w[:, robot_entity_cfg.body_ids[0], 0:7]
+        root_pose_w = robot.data.root_state_w[:, 0:7]
+        joint_pos = robot.data.joint_pos[:, arm_joint_ids]
+
+        ee_pos_b, ee_quat_b = subtract_frame_transforms(
+            root_pose_w[:, 0:3],
+            root_pose_w[:, 3:7],
+            ee_pose_w[:, 0:3],
+            ee_pose_w[:, 3:7],
+        )
+        twist_local = twist_local.to(device=sim.device, dtype=torch.float32).unsqueeze(0)
+        linear_cmd_b = quat_apply(ee_quat_b, twist_local[:, 0:3])
+        angular_cmd_b = quat_apply(ee_quat_b, twist_local[:, 3:6])
+        delta_pose = torch.cat([linear_cmd_b, angular_cmd_b], dim=1) * sim_dt
+        diff_ik_controller.set_command(delta_pose, ee_pos_b, ee_quat_b)
+        joint_pos_des = diff_ik_controller.compute(ee_pos_b, ee_quat_b, jacobian, joint_pos)
+
+        gripper_target = args_cli.closed_gripper_pos if close_gripper else args_cli.open_gripper_pos
+        gripper_targets = torch.full(
+            (scene.num_envs, len(finger_joint_ids)),
+            gripper_target,
+            device=sim.device,
+            dtype=torch.float32,
+        )
+
+        robot.set_joint_position_target(joint_pos_des, joint_ids=arm_joint_ids)
+        robot.set_joint_position_target(gripper_targets, joint_ids=finger_joint_ids)
+        scene.write_data_to_sim()
+        sim.step()
+        scene.update(sim_dt)
+
         current_step += 1
-
         if args_cli.steps > 0 and current_step >= args_cli.steps:
             break
 
