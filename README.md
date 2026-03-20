@@ -1,4 +1,4 @@
-# Xbox Franka Teleoperation
+# Arm_Control_Teleoperation
 
 Small Isaac Lab scripts for controlling a Franka Panda arm with an Xbox controller in Isaac Sim.
 
