@@ -9,6 +9,16 @@ The main entry point is `launch_franka_scene.py`, which launches either:
 
 The repo also contains `play.py`, a separate policy-playback script that appears to belong to a larger Isaac Lab / Berkeley Humanoid training setup.
 
+## Screenshots
+
+### Standalone Scene Teleop
+
+![Standalone Franka teleoperation in Isaac Sim](simple_room.png)
+
+### Pick Cube Task Teleop
+
+![Franka pick cube task in Isaac Sim](pick_cube_task.png)
+
 ## Repository Contents
 
 - `launch_franka_scene.py`: launches Isaac Sim, spawns a Franka Panda, reads Xbox controller input through `pygame`, and converts stick / trigger input into Cartesian end-effector motion plus gripper commands.
