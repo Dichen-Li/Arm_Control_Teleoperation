@@ -237,8 +237,8 @@ class PygameXboxController:
         vx = -left_y
         vy = left_x
         vz = hat_y
-        wx = -right_x
-        wy = -right_y
+        wx = right_x
+        wy = right_y
         wz = hat_x
 
         linear = torch.tensor([vx, vy, vz], dtype=torch.float32)
