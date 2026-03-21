@@ -1,17 +1,20 @@
-"""Launch a Franka teleoperation task in Isaac Sim using an Xbox controller."""
+"""Reusable Franka teleoperation utilities for Isaac Lab tasks."""
 
-import argparse
-import os
-import sys
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import Any
 
-from omni.isaac.lab.app import AppLauncher
-
+import os
+import sys
 
 USER_SITE_MARKER = f"{os.sep}.local{os.sep}lib{os.sep}python"
 sys.path = [path for path in sys.path if USER_SITE_MARKER not in path]
 os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")
+
+import pygame
+import torch
 
 
 SIMPLE_ROOM_USD_RELATIVE_PATH = "Environments/Simple_Room/simple_room.usd"
@@ -35,45 +38,15 @@ OPEN_GRIPPER_POS = 0.04
 CLOSED_GRIPPER_POS = 0.0
 
 
-parser = argparse.ArgumentParser(description="Xbox teleoperation for a Franka arm in Isaac Sim.")
-parser.add_argument(
-    "--environment",
-    type=str,
-    default="simple_room",
-    choices=["simple_room", "pick_cube_task"],
-    help="Environment to launch.",
-)
-parser.add_argument(
-    "--num_envs",
-    type=int,
-    default=1,
-    help="Number of environments to simulate.",
-)
-parser.add_argument(
-    "--steps",
-    type=int,
-    default=0,
-    help="Number of control-loop steps to run. Use 0 to run until the app closes.",
-)
-AppLauncher.add_app_launcher_args(parser)
-args_cli = parser.parse_args()
+@dataclass
+class TaskStepResult:
+    """Task step result used by dataset collection."""
 
-app_launcher = AppLauncher(args_cli)
-simulation_app = app_launcher.app
-
-
-import pygame
-import torch
-
-import omni.isaac.lab.sim as sim_utils
-from omni.isaac.lab.assets import AssetBaseCfg
-from omni.isaac.lab.controllers import DifferentialIKController, DifferentialIKControllerCfg
-from omni.isaac.lab.managers import SceneEntityCfg
-from omni.isaac.lab.scene import InteractiveScene, InteractiveSceneCfg
-from omni.isaac.lab.utils import configclass
-from omni.isaac.lab.utils.assets import ISAAC_NUCLEUS_DIR
-from omni.isaac.lab.utils.math import apply_delta_pose, quat_apply, subtract_frame_transforms
-from omni.isaac.lab_assets import FRANKA_PANDA_HIGH_PD_CFG
+    observation: torch.Tensor
+    reward: torch.Tensor
+    terminated: torch.Tensor
+    truncated: torch.Tensor
+    extras: dict[str, Any]
 
 
 class PygameXboxController:
@@ -88,6 +61,7 @@ class PygameXboxController:
 
     BUTTON_A = 0
     BUTTON_B = 1
+    BUTTON_X = 2
     BUTTON_Y = 3
 
     def __init__(self, dead_zone: float = CONTROLLER_DEAD_ZONE):
@@ -101,6 +75,7 @@ class PygameXboxController:
         self.dead_zone = dead_zone
         self._close_gripper = False
         self._home_requested = False
+        self._discard_requested = False
         self._button_states: dict[int, bool] = {}
 
     def __del__(self):
@@ -112,24 +87,30 @@ class PygameXboxController:
 
     def __str__(self) -> str:
         msg = f"Pygame Xbox Controller: {self._joystick.get_name()}\n"
-        msg += "	Speed up / down: RT / LT\n"
-        msg += "	Translate X/Y: Left Stick\n"
-        msg += "	Translate Z: D-Pad Up / Down\n"
-        msg += "	Roll / Pitch: Right Stick X / Y\n"
-        msg += "	Yaw: D-Pad Left / Right\n"
-        msg += "	Close / Open gripper: A / B\n"
-        msg += "	Reset to home pose: Y\n"
+        msg += "    Speed up / down: RT / LT\n"
+        msg += "    Translate X/Y: Left Stick\n"
+        msg += "    Translate Z: D-Pad Up / Down\n"
+        msg += "    Roll / Pitch: Right Stick X / Y\n"
+        msg += "    Yaw: D-Pad Left / Right\n"
+        msg += "    Close / Open gripper: A / B\n"
+        msg += "    Reset to home pose: Y\n"
         return msg
 
     def reset(self) -> None:
         self._close_gripper = False
         self._home_requested = False
+        self._discard_requested = False
         self._button_states.clear()
         pygame.event.pump()
 
     def consume_home_request(self) -> bool:
         requested = self._home_requested
         self._home_requested = False
+        return requested
+
+    def consume_discard_request(self) -> bool:
+        requested = self._discard_requested
+        self._discard_requested = False
         return requested
 
     def advance(self) -> tuple[torch.Tensor, bool]:
@@ -139,6 +120,8 @@ class PygameXboxController:
             self._close_gripper = True
         if self._button_pressed(self.BUTTON_B):
             self._close_gripper = False
+        if self._button_pressed(self.BUTTON_X):
+            self._discard_requested = True
         if self._button_pressed(self.BUTTON_Y):
             self._home_requested = True
 
@@ -197,23 +180,6 @@ class PygameXboxController:
         return vector * (max_norm / norm)
 
 
-@configclass
-class TeleopSceneCfg(InteractiveSceneCfg):
-    """Single-robot scene for Franka end-effector teleoperation."""
-
-    workspace = AssetBaseCfg(
-        prim_path="/World/Workspace",
-        spawn=sim_utils.UsdFileCfg(usd_path=""),
-    )
-
-    dome_light = AssetBaseCfg(
-        prim_path="/World/Light",
-        spawn=sim_utils.DomeLightCfg(intensity=3000.0, color=(0.75, 0.75, 0.75)),
-    )
-
-    robot = FRANKA_PANDA_HIGH_PD_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
-
-
 def build_home_joint_state(robot, finger_joint_ids) -> tuple[torch.Tensor, torch.Tensor]:
     """Build the joint-space home state used when Y is pressed."""
     joint_pos = robot.data.default_joint_pos.clone()
@@ -245,14 +211,36 @@ def reset_robot_to_home(robot, finger_joint_ids, sim, scene, sim_dt: float, home
     sync_scene_state(sim, scene, sim_dt)
 
 
-def should_stop(current_step: int) -> bool:
-    """Check whether the configured step budget has been reached."""
-    return args_cli.steps > 0 and current_step >= args_cli.steps
-
-
-def create_simple_room_scene(num_envs: int) -> tuple[sim_utils.SimulationContext, InteractiveScene]:
+def create_simple_room_scene(num_envs: int, device: str):
     """Create the simple-room simulation context and interactive scene."""
-    sim_cfg = sim_utils.SimulationCfg(dt=SCENE_DT, device=args_cli.device)
+    try:
+        import omni.isaac.lab.sim as sim_utils
+        from omni.isaac.lab.assets import AssetBaseCfg
+        from omni.isaac.lab.scene import InteractiveScene, InteractiveSceneCfg
+        from omni.isaac.lab.utils import configclass
+        from omni.isaac.lab.utils.assets import ISAAC_NUCLEUS_DIR
+        from omni.isaac.lab_assets import FRANKA_PANDA_HIGH_PD_CFG
+    except ImportError as exc:
+        raise RuntimeError(
+            "simple_room requires Isaac Sim modules that are not available in the current Python environment. "
+            "Use the full Isaac Sim runtime for simple-room teleoperation."
+        ) from exc
+
+    @configclass
+    class TeleopSceneCfg(InteractiveSceneCfg):
+        workspace = AssetBaseCfg(
+            prim_path="/World/Workspace",
+            spawn=sim_utils.UsdFileCfg(usd_path=""),
+        )
+
+        dome_light = AssetBaseCfg(
+            prim_path="/World/Light",
+            spawn=sim_utils.DomeLightCfg(intensity=3000.0, color=(0.75, 0.75, 0.75)),
+        )
+
+        robot = FRANKA_PANDA_HIGH_PD_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
+
+    sim_cfg = sim_utils.SimulationCfg(dt=SCENE_DT, device=device)
     sim = sim_utils.SimulationContext(sim_cfg)
 
     scene_cfg = TeleopSceneCfg(num_envs=num_envs, env_spacing=SCENE_ENV_SPACING)
@@ -265,11 +253,26 @@ def create_simple_room_scene(num_envs: int) -> tuple[sim_utils.SimulationContext
     return sim, scene
 
 
+def extract_policy_observation(observation: Any) -> torch.Tensor:
+    """Extract the policy observation tensor from an Isaac Lab observation payload."""
+    if isinstance(observation, torch.Tensor):
+        return observation
+    if isinstance(observation, dict):
+        if "policy" in observation:
+            return extract_policy_observation(observation["policy"])
+        if "obs" in observation:
+            return extract_policy_observation(observation["obs"])
+        if len(observation) == 1:
+            return extract_policy_observation(next(iter(observation.values())))
+    raise TypeError(f"Unsupported observation payload type: {type(observation)!r}")
+
+
 class TeleopTask(ABC):
     """Shared interface for teleoperated environments."""
 
-    def __init__(self, num_envs: int):
+    def __init__(self, num_envs: int, device: str):
         self.num_envs = num_envs
+        self.device = device
 
     @abstractmethod
     def setup(self) -> None:
@@ -279,24 +282,32 @@ class TeleopTask(ABC):
     def reset_home(self) -> None:
         """Reset the robot state used when Y is pressed."""
 
+    def reset_episode(self) -> torch.Tensor | None:
+        """Reset the whole task episode and return the current observation, if available."""
+        self.reset_home()
+        return self.get_current_observation()
+
     @abstractmethod
     def get_command(self, controller: PygameXboxController) -> Any:
         """Read controller input and convert it to a task-specific command."""
 
     @abstractmethod
-    def apply_command(self, command: Any) -> None:
+    def apply_command(self, command: Any) -> TaskStepResult | None:
         """Apply a task-specific command to the environment."""
 
+    def get_current_observation(self) -> torch.Tensor | None:
+        return None
+
+    def get_success_tensor(self) -> torch.Tensor | None:
+        return None
+
     def get_metrics_message(self, step_count: int) -> str | None:
-        """Return a metrics string for the current step, if any."""
         return None
 
     def get_setup_message(self) -> str | None:
-        """Return a setup message for the task, if any."""
         return None
 
     def get_reset_message(self) -> str:
-        """Return the message printed after a Y reset."""
         return "Reset robot to home pose."
 
     def close(self) -> None:
@@ -307,7 +318,12 @@ class SimpleRoomTask(TeleopTask):
     """Standalone Franka teleoperation inside the Isaac Sim simple room."""
 
     def setup(self) -> None:
-        self.sim, self.scene = create_simple_room_scene(self.num_envs)
+        from omni.isaac.lab.controllers import DifferentialIKController, DifferentialIKControllerCfg
+        from omni.isaac.lab.managers import SceneEntityCfg
+        from omni.isaac.lab.utils.math import subtract_frame_transforms
+
+        self._subtract_frame_transforms = subtract_frame_transforms
+        self.sim, self.scene = create_simple_room_scene(self.num_envs, self.device)
         self.robot = self.scene["robot"]
 
         self.robot_entity_cfg = SceneEntityCfg("robot", joint_names=["panda_joint.*"], body_names=["panda_hand"])
@@ -339,6 +355,8 @@ class SimpleRoomTask(TeleopTask):
         return controller.advance()
 
     def apply_command(self, command: tuple[torch.Tensor, bool]) -> None:
+        from omni.isaac.lab.utils.math import quat_apply
+
         twist_local, close_gripper = command
 
         jacobian = self.robot.root_physx_view.get_jacobians()[:, self.ee_jacobi_idx, :, self.arm_joint_ids]
@@ -346,7 +364,7 @@ class SimpleRoomTask(TeleopTask):
         root_pose_w = self.robot.data.root_state_w[:, 0:7]
         joint_pos = self.robot.data.joint_pos[:, self.arm_joint_ids]
 
-        ee_pos_b, ee_quat_b = subtract_frame_transforms(
+        ee_pos_b, ee_quat_b = self._subtract_frame_transforms(
             root_pose_w[:, 0:3],
             root_pose_w[:, 3:7],
             ee_pose_w[:, 0:3],
@@ -379,7 +397,13 @@ class PickCubeTask(TeleopTask):
     """Isaac Lab pick-cube teleoperation task."""
 
     def setup(self) -> None:
-        import gymnasium as gym
+        try:
+            import gymnasium as gym
+        except ImportError as exc:
+            raise RuntimeError(
+                "Failed to import gymnasium. This is required for the pick_cube_task environment. "
+                "Install it with: pip install gymnasium"
+            ) from exc
 
         import omni.isaac.lab_tasks  # noqa: F401
         import omni.isaac.lab_tasks.manager_based.manipulation.lift.mdp as lift_mdp
@@ -388,7 +412,7 @@ class PickCubeTask(TeleopTask):
 
         env_cfg = parse_env_cfg(
             PICK_CUBE_TASK_ENV_ID,
-            device=args_cli.device,
+            device=self.device,
             num_envs=self.num_envs,
             use_fabric=True,
         )
@@ -399,13 +423,14 @@ class PickCubeTask(TeleopTask):
         )
 
         self.env = gym.make(PICK_CUBE_TASK_ENV_ID, cfg=env_cfg)
-        self.env.reset()
+        observations, _ = self.env.reset()
         self.task_env = self.env.unwrapped
         self.robot = self.task_env.scene["robot"]
         self.finger_joint_ids = self.robot.find_joints("panda_finger_joint.*")[0]
         self.home_state = build_home_joint_state(self.robot, self.finger_joint_ids)
         self.sim_dt = env_cfg.sim.dt * env_cfg.decimation
         self.last_rewards: torch.Tensor | None = None
+        self.last_observation = extract_policy_observation(observations).clone()
 
     def reset_home(self) -> None:
         with torch.inference_mode():
@@ -423,7 +448,16 @@ class PickCubeTask(TeleopTask):
                 self.home_state,
             )
 
+    def reset_episode(self) -> torch.Tensor:
+        with torch.inference_mode():
+            observations, _ = self.env.reset()
+        self.last_rewards = None
+        self.last_observation = extract_policy_observation(observations).clone()
+        return self.last_observation.clone()
+
     def get_command(self, controller: PygameXboxController) -> torch.Tensor:
+        from omni.isaac.lab.utils.math import apply_delta_pose, quat_apply
+
         ee_position, ee_orientation = self._get_ik_frame_pose()
         twist_local, close_gripper = controller.advance()
         twist_local = twist_local.to(device=self.task_env.device, dtype=torch.float32).unsqueeze(0).repeat(self.task_env.num_envs, 1)
@@ -439,21 +473,31 @@ class PickCubeTask(TeleopTask):
         actions[:, 7] = -1.0 if close_gripper else 1.0
         return actions
 
-    def apply_command(self, command: torch.Tensor) -> None:
+    def apply_command(self, command: torch.Tensor) -> TaskStepResult:
         with torch.inference_mode():
-            step_result = self.env.step(command)
-        if len(step_result) == 4:
-            _, rewards, _, _ = step_result
-        else:
-            _, rewards, _, _, _ = step_result
-        self.last_rewards = rewards
+            observations, rewards, terminated, truncated, extras = self.env.step(command)
+        self.last_observation = extract_policy_observation(observations).clone()
+        self.last_rewards = rewards.clone()
+        return TaskStepResult(
+            observation=self.last_observation.clone(),
+            reward=rewards.clone(),
+            terminated=terminated.clone(),
+            truncated=truncated.clone(),
+            extras=extras,
+        )
+
+    def get_current_observation(self) -> torch.Tensor:
+        return self.last_observation.clone()
+
+    def get_success_tensor(self) -> torch.Tensor:
+        return self.task_env.termination_manager.get_term("object_reached_goal").clone()
 
     def get_metrics_message(self, step_count: int) -> str | None:
         if self.last_rewards is None or step_count % PICK_CUBE_METRICS_INTERVAL != 0:
             return None
 
         command_term = self.task_env.command_manager.get_term("object_pose")
-        success = self.task_env.termination_manager.get_term("object_reached_goal").float()
+        success = self.get_success_tensor().float()
         position_error = command_term.metrics.get("position_error")
         orientation_error = command_term.metrics.get("orientation_error")
 
@@ -487,49 +531,6 @@ TASK_TYPES = {
 }
 
 
-def create_task(environment: str, num_envs: int) -> TeleopTask:
+def create_task(environment: str, num_envs: int, device: str) -> TeleopTask:
     """Create the requested teleoperation task."""
-    return TASK_TYPES[environment](num_envs)
-
-
-def main() -> None:
-    controller = PygameXboxController()
-    task = create_task(args_cli.environment, args_cli.num_envs)
-
-    print(controller)
-    task.setup()
-    setup_message = task.get_setup_message()
-    if setup_message is not None:
-        print(setup_message)
-
-    controller.reset()
-    current_step = 0
-
-    while simulation_app.is_running():
-        if controller.consume_home_request():
-            controller.reset()
-            task.reset_home()
-            print(task.get_reset_message())
-            current_step += 1
-            if should_stop(current_step):
-                break
-            continue
-
-        command = task.get_command(controller)
-        task.apply_command(command)
-        current_step += 1
-
-        metrics_message = task.get_metrics_message(current_step)
-        if metrics_message is not None:
-            print(metrics_message)
-        if should_stop(current_step):
-            break
-
-    task.close()
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    finally:
-        simulation_app.close()
+    return TASK_TYPES[environment](num_envs=num_envs, device=device)
